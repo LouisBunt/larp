@@ -1042,6 +1042,15 @@ fn reuse_built_vec<T>(v: &mut Vec<T>) {
 }
 
 impl Built {
+    /// Carry forward only a complete table with one cached record per entry.
+    fn can_carry_entries(&self, count: u32) -> bool {
+        const SHAPE: u32 = crate::tablefill::INDEX | 3 << crate::tablefill::CLASS_SHIFT;
+        count == self.count
+            && self.records.len() == self.entries.len()
+            && self.entries.len() == self.before.len()
+            && self.entries.iter().zip(&self.before).all(|(e, old)| (e ^ old) & SHAPE == 0)
+    }
+
     /// Empties the built list and drops oversized per-vector capacities so
     /// idle command lists do not retain megabytes of descriptor-table scratch.
     fn reuse(&mut self) {
@@ -5559,11 +5568,7 @@ impl State {
             built.entries.clear();
             built.bytes.clear();
             let count = tablefill::entries(described, &mut built.entries)?;
-            const SHAPE: u32 = tablefill::INDEX | 3 << tablefill::CLASS_SHIFT;
-            let from_before = from_before
-                && count == built.count
-                && built.entries.len() == built.before.len()
-                && built.entries.iter().zip(&built.before).all(|(e, old)| (e ^ old) & SHAPE == 0);
+            let from_before = from_before && built.can_carry_entries(count);
             if !from_before {
                 built.words.clear();
                 built.words.resize(count.max(1) as usize, host.title_null());
@@ -7993,5 +7998,27 @@ mod hud_scissors_reuse_tests {
         map_hud_scissors_into(&mut output, &[], viewport);
         assert!(output.is_empty());
         assert_eq!(output.capacity(), capacity);
+    }
+}
+
+
+#[cfg(test)]
+mod carried_table_tests {
+    use super::Built;
+
+    #[test]
+    fn matching_entries_need_a_record_for_every_slot() {
+        let mut built = Built {
+            count: 7,
+            entries: (0..7).collect(),
+            before: (0..7).collect(),
+            records: vec![None; 6],
+            ..Default::default()
+        };
+        assert!(!built.can_carry_entries(7));
+        built.records.push(None);
+        assert!(built.can_carry_entries(7));
+        built.before[6] = 5;
+        assert!(!built.can_carry_entries(7));
     }
 }
