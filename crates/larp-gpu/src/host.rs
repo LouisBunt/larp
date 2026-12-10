@@ -20386,7 +20386,7 @@ extern "system" fn window_proc(
 }
 
 /// For the procedure of a window (the title's, through `larp-hle`, or
-/// ours), before anything else sees `message`: true if it is Alt+Enter or
+/// ours), before anything else sees `message`: true if it is F11, Alt+Enter, or
 /// the deferred startup borderless message in the window the picture is
 /// shown in, which then goes no further. The key
 /// switches that window between how it was and a borderless window over
@@ -20485,17 +20485,18 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
     // The key was already down: a repeat.
     const REPEAT: isize = 1 << 30;
     const VK_RETURN: usize = 0x0D;
-    let enter = match message {
-        WM_SYSKEYDOWN => wparam == VK_RETURN,
-        // The character the key makes, which the default procedure would
-        // turn into the window menu's key.
-        WM_SYSCHAR => wparam == usize::from(b'\r'),
+    const VK_F11: usize = 0x7A;
+    let fullscreen_key = match message {
+        WM_KEYDOWN => wparam == VK_F11,
+        WM_SYSKEYDOWN => wparam == VK_RETURN && lparam & ALT != 0,
+        // Alt+Enter's character would otherwise open the window menu.
+        WM_SYSCHAR => wparam == usize::from(b'\r') && lparam & ALT != 0,
         _ => false,
     };
-    if !enter || lparam & ALT == 0 || hwnd as usize != SHOWN_IN.load(Ordering::Acquire) {
+    if !fullscreen_key || hwnd as usize != SHOWN_IN.load(Ordering::Acquire) {
         return false;
     }
-    if message == WM_SYSKEYDOWN && lparam & REPEAT == 0 {
+    if message != WM_SYSCHAR && lparam & REPEAT == 0 {
         // On the window's own thread and synchronous: the style and place
         // are changed and `WINDOWED` updated before it returns (only the
         // menu's and the start's switches are posted, as `WM_APP_*`).
