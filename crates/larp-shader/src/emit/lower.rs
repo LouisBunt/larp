@@ -11012,10 +11012,16 @@ impl<'a> Lower<'a> {
             "v_cvt_i32_f32" | "v_cvt_u32_f32" | "v_cvt_flr_i32_f32" | "v_cvt_rpi_i32_f32" => {
                 let mut a = f(self, 0)?;
                 if name == "v_cvt_rpi_i32_f32" {
-                    let h = self.s.m.f32(0.5f32.to_bits());
-                    a = self.s.m.bin(c, Bin::Add, a, h);
-                }
-                if name != "v_cvt_i32_f32" && name != "v_cvt_u32_f32" {
+                    // Exact round-half-toward-+inf without `a + 0.5` double-rounding
+                    // (e.g. 0.49999997 -> 0 and 8388609.0 -> 8388609, #2095).
+                    let fl = self.unary(27, a);
+                    let frac = self.s.m.bin(c, Bin::Sub, a, fl);
+                    let half = self.s.m.f32(0.5f32.to_bits());
+                    let up = self.s.m.cmp(c, pred::OGE, frac, half);
+                    let one = self.s.m.f32(1.0f32.to_bits());
+                    let next = self.s.m.bin(c, Bin::Add, fl, one);
+                    a = self.s.m.select(c, up, next, fl);
+                } else if name == "v_cvt_flr_i32_f32" {
                     a = self.unary(27, a);
                 }
                 // D3D's conversions saturate and give 0 for NaN, as the
@@ -13457,9 +13463,11 @@ impl<'a> Lower<'a> {
             // The coordinates the host's sampler takes, of the coordinate VGPRs' values `raw`
             // (from `coord_base`): the f16 halves under a16, a cube's direction, texel
             // coordinates divided by the size of level 0.
+            // `image_get_lod` takes only spatial coordinates (no array slice in vaddr, #2095).
+            let coord_count = if op == 81 { spatial } else { coords };
             let make_coords = |l: &mut Self, raw: &[V]| -> Vec<V> {
                 let mut cs = vec![fu; 4];
-                for (k, slot) in cs.iter_mut().enumerate().take(coords) {
+                for (k, slot) in cs.iter_mut().enumerate().take(coord_count) {
                     let mut x = raw[if *a16 { k / 2 } else { k }];
                     if *a16 {
                         let c = l.cur;
@@ -13487,7 +13495,7 @@ impl<'a> Lower<'a> {
                 }
                 cs
             };
-            let coord_regs = if *a16 { coords.div_ceil(2) } else { coords };
+            let coord_regs = if *a16 { coord_count.div_ceil(2) } else { coord_count };
             let raw = (0..coord_regs)
                 .map(|j| addr_u32(self, coord_base + j))
                 .collect::<Result<Vec<_>, _>>()?;
@@ -16774,5 +16782,32 @@ mod walked_tests {
         let stray: HashMap<Site, &Export> = stray_list.iter().map(|e| (e.site, e)).collect();
         assert_eq!(color_export_output(&outputs, &stray, 0), Some(0));
         assert_eq!(color_export_output(&outputs, &stray, 5), None);
+    }
+
+    #[test]
+    fn cvt_rpi_f32_formula_avoids_double_rounding() {
+        let rpi = |a: f32| -> i32 {
+            let fl = a.floor();
+            let rounded = if (a - fl) >= 0.5 { fl + 1.0 } else { fl };
+            if rounded.is_nan() {
+                0
+            } else if rounded >= i32::MAX as f32 {
+                i32::MAX
+            } else if rounded <= i32::MIN as f32 {
+                i32::MIN
+            } else {
+                rounded as i32
+            }
+        };
+        assert_eq!(rpi(f32::from_bits(0x3eff_ffff)), 0); // 0.49999997: (a + 0.5).floor() wrongly gave 1
+        assert_eq!(rpi(0.5), 1);
+        assert_eq!(rpi(-0.5), 0);
+        assert_eq!(rpi(f32::from_bits(0xbf00_0001)), -1); // -0.50000006
+        assert_eq!(rpi(8_388_609.0), 8_388_609); // 2^23 + 1: (a + 0.5).floor() wrongly gave 8388610
+        assert_eq!(rpi(-8_388_609.0), -8_388_609);
+        assert_eq!(rpi(-0.0), 0);
+        assert_eq!(rpi(f32::NAN), 0);
+        assert_eq!(rpi(f32::INFINITY), i32::MAX);
+        assert_eq!(rpi(f32::NEG_INFINITY), i32::MIN);
     }
 }
