@@ -493,6 +493,20 @@ fn pipeline_blobs_switch_turns_off_only_on_zero_or_off() {
     assert!(!blobs_switch(Some("OFF")));
 }
 
+#[test]
+fn wine_app_cache_respects_pipeline_blob_setting() {
+    for disabled in ["0", "off"] {
+        assert_eq!(app_cache_config("", blobs_switch(Some(disabled))), None);
+        assert_eq!(app_cache_config("breadcrumbs", blobs_switch(Some(disabled))), None);
+    }
+    assert_eq!(app_cache_config("", blobs_switch(None)).as_deref(), Some(APP_CACHE));
+    assert_eq!(
+        app_cache_config("breadcrumbs", blobs_switch(Some("1"))).as_deref(),
+        Some("breadcrumbs,pipeline_library_app_cache"),
+    );
+    assert_eq!(app_cache_config("breadcrumbs; pipeline_library_app_cache", true), None);
+}
+
 /// The only user of [`in_play`] among the tests, so no other test writes
 /// these counters.
 #[test]

@@ -340,10 +340,9 @@ pub(crate) fn prepare_host() {
         return;
     }
     let config = std::env::var("VKD3D_CONFIG").unwrap_or_default();
-    if config.split([',', ';']).any(|o| o.trim() == APP_CACHE) {
+    let Some(config) = app_cache_config(&config, blobs_on()) else {
         return;
-    }
-    let config = if config.trim().is_empty() { APP_CACHE.to_owned() } else { format!("{config},{APP_CACHE}") };
+    };
     // SAFETY: on Windows the standard library sets the variable under its
     // own lock with SetEnvironmentVariableW, which is safe to call while
     // other threads run; nothing holds a pointer into the environment.
@@ -352,6 +351,18 @@ pub(crate) fn prepare_host() {
         config,
         "vkd3d-proton: keeps compiled pipelines in their cached blobs, not in a cache of its own"
     );
+}
+
+/// The VKD3D override is useful only when Larp keeps its own blobs.
+fn app_cache_config(config: &str, blobs_enabled: bool) -> Option<String> {
+    if !blobs_enabled || config.split([',', ';']).any(|flag| flag.trim() == APP_CACHE) {
+        return None;
+    }
+    Some(if config.trim().is_empty() {
+        APP_CACHE.to_owned()
+    } else {
+        format!("{config},{APP_CACHE}")
+    })
 }
 
 /// Host pipelines made, and created from their blobs, since the start.
