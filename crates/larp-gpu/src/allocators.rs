@@ -38,35 +38,35 @@ const KINDS: [D3D12_COMMAND_LIST_TYPE; 2] = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D
 
 /// One thread's reset-and-free allocators, by kind (LIFO for hot reuse).
 struct Home<T> {
-    by_kind: Mutex<[Vec<T>; 2]>,
+    by_kind: Mutex<Option<[Vec<T>; 2]>>,
 }
 
 impl<T> Home<T> {
     fn new() -> Self {
-        Self { by_kind: Mutex::new([Vec::new(), Vec::new()]) }
+        Self { by_kind: Mutex::new(Some([Vec::new(), Vec::new()])) }
     }
 
     fn push(&self, kind: usize, item: T, free_count: &AtomicUsize) {
-        self.by_kind.lock().unwrap_or_else(|e| e.into_inner())[kind].push(item);
-        free_count.fetch_add(1, Relaxed);
+        let mut state = self.by_kind.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(by_kind) = state.as_mut() {
+            by_kind[kind].push(item);
+            free_count.fetch_add(1, Relaxed);
+        }
     }
 
     fn pop(&self, kind: usize, free_count: &AtomicUsize) -> Option<T> {
-        let item = self.by_kind.lock().unwrap_or_else(|e| e.into_inner())[kind].pop();
-        if item.is_some() {
-            free_count.fetch_sub(1, Relaxed);
-        }
-        item
+        let mut state = self.by_kind.lock().unwrap_or_else(|e| e.into_inner());
+        let item = state.as_mut()?[kind].pop()?;
+        free_count.fetch_sub(1, Relaxed);
+        Some(item)
     }
 
-    fn drain_all(&self, free_count: &AtomicUsize) -> Vec<T> {
-        let mut by_kind = self.by_kind.lock().unwrap_or_else(|e| e.into_inner());
-        let mut drained = Vec::with_capacity(by_kind[DIRECT].len() + by_kind[COPY].len());
-        for q in &mut *by_kind {
-            free_count.fetch_sub(q.len(), Relaxed);
-            drained.append(q);
-        }
-        drained
+    /// Reject later returns, including from workers that upgraded a Weak before teardown.
+    fn close(&self, free_count: &AtomicUsize) -> Option<[Vec<T>; 2]> {
+        let mut state = self.by_kind.lock().unwrap_or_else(|e| e.into_inner());
+        let by_kind = state.take()?;
+        free_count.fetch_sub(by_kind[DIRECT].len() + by_kind[COPY].len(), Relaxed);
+        Some(by_kind)
     }
 }
 
@@ -226,11 +226,16 @@ mod tests {
         home.push(COPY, 20u32, &free_count);
         assert_eq!(free_count.load(Relaxed), 2);
 
-        let drained = home.drain_all(&free_count);
-        assert_eq!(drained, [10, 20]);
+        let in_flight = weak.upgrade().unwrap();
+        let drained = home.close(&free_count);
+        assert_eq!(drained, Some([vec![10], vec![20]]));
+        drop(home);
+
+        in_flight.push(DIRECT, 30, &free_count);
+        assert_eq!(in_flight.pop(DIRECT, &free_count), None);
         assert_eq!(free_count.load(Relaxed), 0);
 
-        drop(home);
+        drop(in_flight);
         assert!(weak.upgrade().is_none());
     }
 }
@@ -256,7 +261,7 @@ impl Drop for Taken {
     fn drop(&mut self) {
         self.let_go();
         if let Some(home) = self.home.take() {
-            drop(home.drain_all(&FREE_COUNT));
+            drop(home.close(&FREE_COUNT));
         }
     }
 }
