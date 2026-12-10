@@ -8868,7 +8868,9 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let i32t = self.s.t.i32;
         let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
-        let mip = if image.is_some() && !uav {
+        // Emit mip 0 for image UAVs too (matching DXC); an undef mip operand
+        // can be folded to zero dimensions by downstream shader converters (#4979).
+        let mip = if image.is_some() {
             self.s.m.i32(0)
         } else {
             self.s.m.undef(i32t)
@@ -14709,10 +14711,7 @@ impl<'a> Lower<'a> {
                 break;
             }
             let found = match e.target {
-                Target::Color(n) => outputs
-                    .iter()
-                    .position(|o| o.kind == 16 && o.row == Some(u32::from(n)))
-                    .map(|id| (id, ch)),
+                Target::Color(n) => color_export_output(outputs, self.exports, n).map(|id| (id, ch)),
                 Target::Position(0) => by_kind(3).map(|id| (id, ch)),
                 Target::Depth => match ch {
                     0 => by_kind(17)
@@ -15715,6 +15714,48 @@ const RCP_CARRIERS: &[&str] = &[
     "v_max_f32",
 ];
 
+/// Maps a pixel shader's hardware `mrt<n>` export to its `SV_Target` output row.
+///
+/// Most shaders export directly by `SV_Target` row (`mrt0` -> `SV_Target0`, `mrt2` -> `SV_Target2`).
+/// Shaders with sparse `SV_Target` declarations (e.g. `SV_Target0/2/4`) can export compact hardware
+/// indices (`exp mrt0/1/2`); if any exported color target has no direct row match and every exported
+/// color index fits in `0..color_rows.len()`, map compactly in ascending `SV_Target` row order (#3259).
+fn color_export_output(
+    outputs: &[SigElement],
+    exports: &HashMap<Site, &Export>,
+    mrt: u8,
+) -> Option<usize> {
+    let mut color_rows: Vec<(u32, usize)> = outputs
+        .iter()
+        .enumerate()
+        .filter(|(_, o)| o.kind == 16)
+        .filter_map(|(id, o)| o.row.map(|r| (r, id)))
+        .collect();
+    color_rows.sort_by_key(|&(row, _)| row);
+
+    let mut any_missing_direct = false;
+    let mut all_within_compact = true;
+    for e in exports.values() {
+        if let Target::Color(k) = e.target {
+            if !color_rows.iter().any(|&(row, _)| row == u32::from(k)) {
+                any_missing_direct = true;
+            }
+            if usize::from(k) >= color_rows.len() {
+                all_within_compact = false;
+            }
+        }
+    }
+
+    if any_missing_direct && all_within_compact {
+        color_rows.get(usize::from(mrt)).map(|&(_, id)| id)
+    } else {
+        color_rows
+            .iter()
+            .find(|&&(row, _)| row == u32::from(mrt))
+            .map(|&(_, id)| id)
+    }
+}
+
 /// [`Lower::rcp_rounded`] on bits: `r` (near `1 / a`) moved to the rounded reciprocal.
 #[cfg(test)]
 fn rcp_rounded_bits(a: u32, r: u32) -> u32 {
@@ -16686,5 +16727,52 @@ mod walked_tests {
         // no condition: new once, then every walk from that join is old
         assert!(walked.first(Value(1), &[]));
         assert!(!walked.first(Value(1), &[(0, false)]));
+    }
+
+    #[test]
+    fn compact_color_exports_map_to_sparse_sv_targets() {
+        use super::{Export, SigElement, Site, Target, color_export_output};
+        let mk_out = |row: u32| SigElement {
+            name: "SV_Target".into(),
+            index: row,
+            kind: 16,
+            comp: 3,
+            row: Some(row),
+            col: 0,
+            cols: 4,
+            usage: 0xf,
+            interp: 0,
+            half: false,
+        };
+        let mk_exp = |i: usize, mrt: u8| Export {
+            site: (0, i),
+            target: Target::Color(mrt),
+            values: [None; 4],
+            compressed: false,
+            done: false,
+        };
+
+        // Sparse SV_Target0/2/4 with compact exp mrt0/1/2 (#3259 PS_DecorationBlend_1010)
+        let outputs = vec![mk_out(0), mk_out(2), mk_out(4)];
+        let compact_list = [mk_exp(0, 0), mk_exp(1, 1), mk_exp(2, 2)];
+        let compact: HashMap<Site, &Export> = compact_list.iter().map(|e| (e.site, e)).collect();
+        assert_eq!(color_export_output(&outputs, &compact, 0), Some(0));
+        assert_eq!(color_export_output(&outputs, &compact, 1), Some(1));
+        assert_eq!(color_export_output(&outputs, &compact, 2), Some(2));
+        assert_eq!(color_export_output(&outputs, &compact, 3), None);
+
+        // Sparse SV_Target0/2/4 with direct exp mrt0/2/4 stays direct
+        let direct_list = [mk_exp(0, 0), mk_exp(1, 2), mk_exp(2, 4)];
+        let direct: HashMap<Site, &Export> = direct_list.iter().map(|e| (e.site, e)).collect();
+        assert_eq!(color_export_output(&outputs, &direct, 0), Some(0));
+        assert_eq!(color_export_output(&outputs, &direct, 2), Some(1));
+        assert_eq!(color_export_output(&outputs, &direct, 4), Some(2));
+        assert_eq!(color_export_output(&outputs, &direct, 1), None);
+
+        // Stray export past color_rows.len() does not misroute
+        let stray_list = [mk_exp(0, 0), mk_exp(1, 5)];
+        let stray: HashMap<Site, &Export> = stray_list.iter().map(|e| (e.site, e)).collect();
+        assert_eq!(color_export_output(&outputs, &stray, 0), Some(0));
+        assert_eq!(color_export_output(&outputs, &stray, 5), None);
     }
 }
