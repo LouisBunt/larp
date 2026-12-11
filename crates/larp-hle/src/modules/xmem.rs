@@ -1336,12 +1336,67 @@ pub extern "system" fn XMemMapPhysicalPages(
             };
             larp_gpu::title_memory_view_short(why, 1);
         }
+        if n == 1 && !first.section.4 {
+            warn_if_non_alias_page_aliased(&physical, base + i * PAGE, pages[i], &first);
+        }
         if !map_joined(&mut physical, base + i * PAGE, run * PAGE, first) {
             return std::ptr::null_mut();
         }
         i += run;
     }
     address
+}
+
+/// Local diagnostic for #4311 / #2568: logs if a single-page non-alias-pool
+/// mapping places a physical slice at `new_va` while the exact same slice is
+/// still mapped at another virtual address in `physical.views`.
+fn warn_if_non_alias_page_aliased(physical: &Physical, new_va: usize, page: usize, slice: &Slice) -> Option<usize> {
+    let existing_va = find_aliased_va(physical, new_va, slice)?;
+    static HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let hit = HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if hit <= 32 || hit.is_power_of_two() {
+        use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+        let mut frames = [std::ptr::null_mut(); 4];
+        // SAFETY: room for 4 return addresses.
+        let captured = unsafe { RtlCaptureStackBackTrace(1, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) } as usize;
+        let image = crate::runtime::main_image().unwrap_or(0);
+        let fmt_frame = |ptr: *mut c_void| {
+            let addr = ptr as usize;
+            if image != 0 && addr >= image && addr - image < 0x1000_0000 {
+                format!("+{:#x}", addr - image)
+            } else {
+                format!("{addr:#x}")
+            }
+        };
+        let stack: Vec<String> = frames[..captured].iter().copied().map(fmt_frame).collect();
+        tracing::warn!(
+            hit,
+            new_va = format_args!("{new_va:#x}"),
+            existing_va = format_args!("{existing_va:#x}"),
+            delta = format_args!("{:#x}", new_va.abs_diff(existing_va)),
+            page = format_args!("{page:#x}"),
+            slice_index = slice.index,
+            caller_stack = ?stack,
+            "xmem-diag: non-alias physical page mapped at two VAs simultaneously"
+        );
+    }
+    Some(existing_va)
+}
+
+fn find_aliased_va(physical: &Physical, new_va: usize, slice: &Slice) -> Option<usize> {
+    for (&view_base, &(view_len, ref view_slice)) in &physical.views {
+        if !Arc::ptr_eq(&view_slice.section, &slice.section) {
+            continue;
+        }
+        let view_pages = view_len / PAGE;
+        if slice.index >= view_slice.index && slice.index < view_slice.index + view_pages {
+            let existing_va = view_base + (slice.index - view_slice.index) * PAGE;
+            if existing_va != new_va {
+                return Some(existing_va);
+            }
+        }
+    }
+    None
 }
 
 #[cfg(feature = "diagnostics")]
@@ -2358,6 +2413,24 @@ mod tests {
         let mut none = 0usize;
         assert_eq!(XMemAllocatePhysicalPages(0, &mut none, pages.as_mut_ptr()), 0);
         assert_eq!(PHYSICAL_BYTES.load(Ordering::Relaxed), before);
+    }
+
+    #[test]
+    fn find_aliased_va_detects_duplicate_slice_mapping() {
+        let mut phys = Physical::default();
+        let section = Arc::new(Section(std::ptr::null_mut(), Vec::new().into(), 4 * PAGE, Mutex::default(), false));
+        let other_section = Arc::new(Section(std::ptr::null_mut(), Vec::new().into(), 4 * PAGE, Mutex::default(), false));
+        // View at 0x1_3742_0000 covering 2 pages: slice indices 5 and 6.
+        phys.views.insert(0x1_3742_0000, (2 * PAGE, Slice { section: section.clone(), index: 5 }));
+
+        // Mapping slice 6 at a different VA (0x1_3745_0000) reports the existing VA (0x1_3743_0000).
+        let dup = Slice { section: section.clone(), index: 6 };
+        assert_eq!(find_aliased_va(&phys, 0x1_3745_0000, &dup), Some(0x1_3743_0000));
+        // Remapping at the exact same VA is not an alias.
+        assert_eq!(find_aliased_va(&phys, 0x1_3743_0000, &dup), None);
+        // Different slice index in same section or different section is not an alias.
+        assert_eq!(find_aliased_va(&phys, 0x1_3745_0000, &Slice { section: section.clone(), index: 7 }), None);
+        assert_eq!(find_aliased_va(&phys, 0x1_3745_0000, &Slice { section: other_section, index: 6 }), None);
     }
 
     /// `XMemAllocDefault` blocks count while they live.

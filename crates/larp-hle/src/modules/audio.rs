@@ -2818,6 +2818,7 @@ mod tests {
             pcm: VecDeque::from(vec![123i16; SAMPLES_PER_BLOCK]),
             scratch: Vec::new(),
             frame_buf: Vec::new(),
+            frame_cursor: Default::default(),
             skip: 0,
             ended: true,
             trace: Trace {
