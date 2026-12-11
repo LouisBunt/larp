@@ -281,6 +281,7 @@ pub fn run(
         crate::hud_virtual::configure_live(image.base(), image.base() + mode.reset_request, output);
     }
     crate::hooks::view_pool_free(&hash, image.base());
+    crate::hooks::shape_test_ring_guard(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
     crate::hooks::lod_scale(&hash, image.base());
