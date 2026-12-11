@@ -45,6 +45,12 @@ jobs:
       - name: Test PR guardrail cache classification
         run: node --test .github/tests/pr-guardrails-cache.test.cjs
 
+      - name: Run tools regression tests
+        run: |
+          python3 -m unittest discover -s tools/frame-report -p 'test_*.py' -v
+          python3 -m unittest discover -s tools/queue-report -p 'test_*.py' -v
+          python3 -m unittest discover -s tools/measure/tests -p 'test_*.py' -v
+
       - name: Validate locales JSON files
         run: |
           if [ -d locales ]; then
