@@ -3215,13 +3215,73 @@ mod tests {
         assert_eq!(count, 1);
         assert_eq!(queue[1], 30);
     }
+
+    #[test]
+    fn classify_ring_vtable_accepts_only_four_derived_classes_and_flags_root_or_garbage() {
+        let base = 0x1_4000_0000usize;
+        for rva in super::DERIVED_VTABLE_RVAS {
+            assert_eq!(super::classify_ring_vtable(base, base + rva), Ok(rva));
+        }
+        assert_eq!(
+            super::classify_ring_vtable(base, base + super::ROOT_VTABLE_RVA),
+            Err(Some(super::ROOT_VTABLE_RVA))
+        );
+        // Unrelated in-image vtable is rejected with its RVA.
+        assert_eq!(super::classify_ring_vtable(base, base + 0x1234), Err(Some(0x1234)));
+        // Null, low, or out-of-image pointers are rejected with None.
+        assert_eq!(super::classify_ring_vtable(base, 0), Err(None));
+        assert_eq!(super::classify_ring_vtable(base, 0xdead_beef), Err(None));
+        assert_eq!(super::classify_ring_vtable(0, base + super::DERIVED_VTABLE_RVAS[0]), Err(None));
+    }
+
+    #[test]
+    fn evict_ring_entry_with_snapshot_preserves_order_and_adjusts_snapshot_count() {
+        let mut queue = [0usize; 300];
+        // head = 298 -> logical 0..5 at physical 299, 0, 1, 2, 3.
+        let mut head = 298i32;
+        let mut count = 5i32;
+        let mut snapshot = 3i32;
+        // Mark logical 0 (dead), 2 (dead), 4 (dead); logical 1 (live=20) and 3 (live=40) survive.
+        let vals = [10usize, 20, 30, 40, 50];
+        for (i, &v) in vals.iter().enumerate() {
+            let phys = (head + i as i32 + 1).rem_euclid(300) as usize;
+            queue[phys] = v;
+        }
+        let mut i = 0i32;
+        let mut visited_live = Vec::new();
+        while i < count {
+            let phys = (head + i + 1).rem_euclid(300) as usize;
+            let v = queue[phys];
+            if v == 10 || v == 30 || v == 50 {
+                super::evict_ring_entry_with_snapshot(
+                    &mut queue,
+                    &mut head,
+                    &mut count,
+                    &mut snapshot,
+                    i,
+                    true,
+                );
+            } else {
+                visited_live.push(v);
+                i += 1;
+            }
+        }
+        assert_eq!(visited_live, vec![20, 40]);
+        assert_eq!(count, 2);
+        // Logical 0 and 2 were < snapshot(3), logical 4 was >= snapshot -> snapshot drops from 3 to 1.
+        assert_eq!(snapshot, 1);
+        let remaining: Vec<usize> = (0..count)
+            .map(|idx| queue[(head + idx + 1).rem_euclid(300) as usize])
+            .collect();
+        assert_eq!(remaining, vec![20, 40]);
+    }
 }
 
-/// Guards the title's 300-slot async shape-test ring (`+0x53346f0` insert and
-/// `+0x4f678f0` remove on build `b99f876b74d4a77f`) against double-inserts of
-/// already-registered objects (`obj->id != 0xffffffff`) and out-of-bounds
-/// removals of unregistered entries (`obj->id == 0xffffffff` / `slot >= 300`),
-/// logging every prevented event in `play.log` (#2568 / #4311).
+/// Guards the title's 300-slot async shape-test ring (`+0x53346f0` insert,
+/// `+0x4f678f0` remove, `+0x6fd680` prepare, `+0x4f677a0` collect on build
+/// `b99f876b74d4a77f`) against invalid/destroyed/freed ring entries,
+/// double-inserts, and OOB removals, recording each slot's original derived
+/// vtable and insert caller RVA (#2568 / #4311).
 pub fn shape_test_ring_guard(blake3_hex: &str, base: usize) {
     const BUILD_HASH: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
     if blake3_hex != BUILD_HASH {
@@ -3231,6 +3291,10 @@ pub fn shape_test_ring_guard(blake3_hex: &str, base: usize) {
     const INSERT_ENTRY: &[u8] = &[0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8d, 0xb1, 0x10, 0x07, 0x00, 0x00];
     const REMOVE_RVA: usize = 0x4f6_78f0;
     const REMOVE_ENTRY: &[u8] = &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x28, 0x44, 0x8b, 0x72, 0x08, 0x48, 0x89, 0xd6];
+    const PREPARE_RVA: usize = 0x6fd_680;
+    const PREPARE_ENTRY: &[u8] = &[0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8d, 0xb1, 0x10, 0x07, 0x00, 0x00];
+    const COLLECT_RVA: usize = 0x4f6_77a0;
+    const COLLECT_ENTRY: &[u8] = &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x28, 0x48, 0x8d, 0xb1, 0x10, 0x07, 0x00, 0x00];
 
     RING_IMAGE_BASE.store(base, Ordering::Release);
     // SAFETY: matched to exact BLAKE3 image hash, prologues verified byte-for-byte
@@ -3247,11 +3311,124 @@ pub fn shape_test_ring_guard(blake3_hex: &str, base: usize) {
         Ok(()) => tracing::info!("hook: ring-guard remove placed at title+{REMOVE_RVA:#x}"),
         Err(e) => tracing::warn!("hook: ring-guard remove not placed: {e}"),
     }
+    match unsafe {
+        larp_loader::detour(base + PREPARE_RVA, PREPARE_ENTRY, &[], shape_test_ring_prepare as *const () as usize, &RING_PREPARE)
+    } {
+        Ok(()) => tracing::info!("hook: ring-guard prepare placed at title+{PREPARE_RVA:#x}"),
+        Err(e) => tracing::warn!("hook: ring-guard prepare not placed: {e}"),
+    }
+    match unsafe {
+        larp_loader::detour(base + COLLECT_RVA, COLLECT_ENTRY, &[], shape_test_ring_collect as *const () as usize, &RING_COLLECT)
+    } {
+        Ok(()) => tracing::info!("hook: ring-guard collect placed at title+{COLLECT_RVA:#x}"),
+        Err(e) => tracing::warn!("hook: ring-guard collect not placed: {e}"),
+    }
 }
+
+const ROOT_VTABLE_RVA: usize = 0x651_d140;
+/// Complete set of derived vtables in the `+0x651d140` shape-test hierarchy:
+/// - `+0x638d530`: pooled `0x690` class (non-refcounted)
+/// - `+0x651c340`: `0x2d0` refcounted class (`+0x2c0`)
+/// - `+0x6344f50`: `0x9b0` refcounted class (`+0x9a0`)
+/// - `+0x63cc6a0`: `0x880` refcounted class (`+0x870`)
+const DERIVED_VTABLE_RVAS: [usize; 4] = [0x638_d530, 0x651_c340, 0x634_4f50, 0x63c_c6a0];
+const MGR_LOCK_RVA: usize = 0x4b40;
+const MGR_UNLOCK_RVA: usize = 0x4d9_dab0;
+const FREE_HANDLE_SLOT_RVA: usize = 0x4f6_79f0;
 
 static RING_IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 static RING_INSERT: AtomicUsize = AtomicUsize::new(0);
 static RING_REMOVE: AtomicUsize = AtomicUsize::new(0);
+static RING_PREPARE: AtomicUsize = AtomicUsize::new(0);
+static RING_COLLECT: AtomicUsize = AtomicUsize::new(0);
+
+static RING_INSERT_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static RING_REMOVE_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static RING_DOUBLE_INSERT_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static RING_INVALID_INSERT_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static RING_OOB_REMOVE_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static RING_DEAD_EVICT_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[derive(Clone, Copy)]
+struct RingShadowSlot {
+    obj: usize,
+    id: u32,
+    vtable_rva: usize,
+    caller_rva: usize,
+}
+
+impl RingShadowSlot {
+    const EMPTY: Self = Self {
+        obj: 0,
+        id: u32::MAX,
+        vtable_rva: 0,
+        caller_rva: 0,
+    };
+}
+
+static RING_SHADOW: std::sync::Mutex<[RingShadowSlot; 300]> =
+    std::sync::Mutex::new([RingShadowSlot::EMPTY; 300]);
+
+fn classify_ring_vtable(image_base: usize, vtable: usize) -> Result<usize, Option<usize>> {
+    if image_base == 0 {
+        return Err(None);
+    }
+    for rva in DERIVED_VTABLE_RVAS {
+        if vtable == image_base.wrapping_add(rva) {
+            return Ok(rva);
+        }
+    }
+    if vtable >= image_base && vtable - image_base < 0x1000_0000 {
+        Err(Some(vtable - image_base))
+    } else {
+        Err(None)
+    }
+}
+
+/// Fault-safely reads `(vtable, id, state)` from a shape-test object header.
+fn probe_ring_object(obj_addr: usize) -> Option<(usize, u32, u32)> {
+    if obj_addr < 0x10000 || (obj_addr & 7) != 0 {
+        return None;
+    }
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut buf = [0u8; 16];
+    let mut read = 0usize;
+    // SAFETY: `ReadProcessMemory` safely returns 0 on unmapped/inaccessible addresses.
+    let ok = unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(),
+            obj_addr as *const std::ffi::c_void,
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            &mut read,
+        )
+    };
+    if ok == 0 || read != 16 {
+        return None;
+    }
+    let vtable = usize::from_ne_bytes(buf[0..8].try_into().ok()?);
+    let id = u32::from_ne_bytes(buf[8..12].try_into().ok()?);
+    let state = u32::from_ne_bytes(buf[12..16].try_into().ok()?);
+    Some((vtable, id, state))
+}
+
+fn immediate_title_caller_rva(image_base: usize) -> usize {
+    if image_base == 0 {
+        return 0;
+    }
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+    let mut frames = [std::ptr::null_mut(); 2];
+    // SAFETY: room for 2 return addresses.
+    let n = unsafe { RtlCaptureStackBackTrace(2, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) } as usize;
+    for &p in &frames[..n] {
+        let a = p as usize;
+        if a >= image_base && a - image_base < 0x1000_0000 {
+            return a - image_base;
+        }
+    }
+    0
+}
 
 fn format_ring_caller_stack() -> Vec<String> {
     use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
@@ -3272,41 +3449,117 @@ fn format_ring_caller_stack() -> Vec<String> {
         .collect()
 }
 
+fn format_ring_vtable(image_base: usize, probed: Option<(usize, u32, u32)>) -> String {
+    let Some((vt, _, _)) = probed else {
+        return "<unreadable>".to_owned();
+    };
+    match classify_ring_vtable(image_base, vt) {
+        Ok(rva) => format!("derived(+{rva:#x})"),
+        Err(Some(ROOT_VTABLE_RVA)) => format!("root(+{ROOT_VTABLE_RVA:#x})"),
+        Err(Some(rva)) => format!("title+{rva:#x}"),
+        Err(None) => format!("{vt:#x}"),
+    }
+}
+
 extern "system" fn shape_test_ring_insert(mgr: *mut u8, obj: *mut u8) -> u32 {
-    if !obj.is_null() {
-        // SAFETY: `obj` is the title's ring object; `+0x8` is `id` and `+0xc` is `state`.
-        let (id, state) = unsafe { (*(obj.add(8) as *const u32), *(obj.add(12) as *const u32)) };
-        if id != u32::MAX {
-            static HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let hit = HITS.fetch_add(1, Ordering::Relaxed) + 1;
+    let image = RING_IMAGE_BASE.load(Ordering::Acquire);
+    let obj_addr = obj as usize;
+    let probed = probe_ring_object(obj_addr);
+    let derived_rva = match probed.and_then(|(vt, _, _)| classify_ring_vtable(image, vt).ok()) {
+        Some(rva) => rva,
+        None => {
+            let hit = RING_INVALID_INSERT_HITS.fetch_add(1, Ordering::Relaxed) + 1;
             if hit <= 32 || hit.is_power_of_two() {
                 tracing::warn!(
                     hit,
                     mgr = format_args!("{:#x}", mgr as usize),
-                    obj = format_args!("{:#x}", obj as usize),
-                    existing_id = format_args!("{id:#x}"),
-                    state,
+                    obj = format_args!("{obj_addr:#x}"),
+                    vtable = format_ring_vtable(image, probed),
                     caller_stack = ?format_ring_caller_stack(),
-                    "ring-guard: prevented double-insert of already-registered ring object"
+                    "ring-guard: rejected insert of unreadable/non-derived ring object (#4311)"
                 );
             }
+            return u32::MAX;
+        }
+    };
+
+    let (_, id, state) = probed.unwrap();
+    if id != u32::MAX {
+        let slot = (id & 0xffff) as usize;
+        let still_registered = slot < 300
+            && !mgr.is_null()
+            // SAFETY: `mgr + 0x730` holds the 300-slot handles table `[usize; 300]`.
+            && unsafe { *(mgr.add(0x730 + slot * 8) as *const usize) == obj_addr };
+        let hit = RING_DOUBLE_INSERT_HITS.fetch_add(1, Ordering::Relaxed) + 1;
+        if hit <= 32 || hit.is_power_of_two() {
+            tracing::warn!(
+                hit,
+                mgr = format_args!("{:#x}", mgr as usize),
+                obj = format_args!("{obj_addr:#x}"),
+                existing_id = format_args!("{id:#x}"),
+                state,
+                still_registered,
+                vtable = format_args!("+{derived_rva:#x}"),
+                caller_stack = ?format_ring_caller_stack(),
+                "ring-guard: insert called with non-sentinel id"
+            );
+        }
+        if still_registered {
             return id;
         }
+        // SAFETY: `obj` was probed readable and is not registered in `handles[slot]`; reset stale id.
+        unsafe { *(obj.add(8) as *mut u32) = u32::MAX };
     }
+
+    let caller_rva = immediate_title_caller_rva(image);
     let orig: extern "system" fn(*mut u8, *mut u8) -> u32 =
         // SAFETY: trampoline installed by `shape_test_ring_guard`.
         unsafe { std::mem::transmute(RING_INSERT.load(Ordering::Acquire)) };
-    orig(mgr, obj)
+    let new_id = orig(mgr, obj);
+
+    let total = RING_INSERT_TOTAL.fetch_add(1, Ordering::Relaxed) + 1;
+    if new_id != u32::MAX {
+        let slot = (new_id & 0xffff) as usize;
+        if slot < 300 {
+            if let Ok(mut shadow) = RING_SHADOW.lock() {
+                shadow[slot] = RingShadowSlot {
+                    obj: obj_addr,
+                    id: new_id,
+                    vtable_rva: derived_rva,
+                    caller_rva,
+                };
+            }
+        }
+    }
+    if total % 500_000 == 0 {
+        tracing::info!(
+            inserts = total,
+            removes = RING_REMOVE_TOTAL.load(Ordering::Relaxed),
+            double_inserts = RING_DOUBLE_INSERT_HITS.load(Ordering::Relaxed),
+            invalid_inserts = RING_INVALID_INSERT_HITS.load(Ordering::Relaxed),
+            oob_removes = RING_OOB_REMOVE_HITS.load(Ordering::Relaxed),
+            dead_evictions = RING_DEAD_EVICT_HITS.load(Ordering::Relaxed),
+            "ring-guard: periodic counters"
+        );
+    }
+    new_id
 }
 
 extern "system" fn shape_test_ring_remove(mgr: *mut u8, obj: *mut u8, ring_idx: i32) {
+    RING_REMOVE_TOTAL.fetch_add(1, Ordering::Relaxed);
     if !obj.is_null() {
         // SAFETY: `obj` is the title's ring object; `+0x8` is `id`.
         let id = unsafe { *(obj.add(8) as *const u32) };
         let slot = (id & 0xffff) as usize;
+        if slot < 300 {
+            if let Ok(mut shadow) = RING_SHADOW.lock() {
+                if shadow[slot].obj == obj as usize {
+                    shadow[slot] = RingShadowSlot::EMPTY;
+                }
+            }
+        }
         if id == u32::MAX || slot >= 300 {
-            static HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let hit = HITS.fetch_add(1, Ordering::Relaxed) + 1;
+            let hit = RING_OOB_REMOVE_HITS.fetch_add(1, Ordering::Relaxed) + 1;
             if hit <= 32 || hit.is_power_of_two() {
                 tracing::warn!(
                     hit,
@@ -3335,6 +3588,154 @@ extern "system" fn shape_test_ring_remove(mgr: *mut u8, obj: *mut u8, ring_idx: 
         // SAFETY: trampoline installed by `shape_test_ring_guard`.
         unsafe { std::mem::transmute(RING_REMOVE.load(Ordering::Acquire)) };
     orig(mgr, obj, ring_idx);
+}
+
+extern "system" fn shape_test_ring_prepare(mgr: *mut u8) {
+    scrub_dead_ring_entries(mgr, "prepare", false);
+    let orig: extern "system" fn(*mut u8) =
+        // SAFETY: trampoline installed by `shape_test_ring_guard`.
+        unsafe { std::mem::transmute(RING_PREPARE.load(Ordering::Acquire)) };
+    orig(mgr);
+}
+
+extern "system" fn shape_test_ring_collect(mgr: *mut u8) {
+    scrub_dead_ring_entries(mgr, "collect", true);
+    let orig: extern "system" fn(*mut u8) =
+        // SAFETY: trampoline installed by `shape_test_ring_guard`.
+        unsafe { std::mem::transmute(RING_COLLECT.load(Ordering::Acquire)) };
+    orig(mgr);
+}
+
+fn scrub_dead_ring_entries(mgr: *mut u8, phase: &'static str, update_snapshot: bool) {
+    let image = RING_IMAGE_BASE.load(Ordering::Acquire);
+    if mgr.is_null() || image == 0 {
+        return;
+    }
+    let mgr_lock: extern "system" fn(*mut u8) =
+        // SAFETY: verified title mutex lock function at `image + 0x4b40`.
+        unsafe { std::mem::transmute(image + MGR_LOCK_RVA) };
+    let mgr_unlock: extern "system" fn(*mut u8) =
+        // SAFETY: verified title mutex unlock function at `image + 0x4d9dab0`.
+        unsafe { std::mem::transmute(image + MGR_UNLOCK_RVA) };
+    let free_handle_slot: extern "system" fn(*mut u8, u32) =
+        // SAFETY: verified title handle-slot release function at `image + 0x4f679f0`.
+        unsafe { std::mem::transmute(image + FREE_HANDLE_SLOT_RVA) };
+
+    // SAFETY: `mgr + 0x710` is the manager's mutex; always unlocked before returning.
+    let lock_ptr = unsafe { mgr.add(0x710) };
+    mgr_lock(lock_ptr);
+
+    // SAFETY: protected by `mgr + 0x710`; offsets verified for build `b99f876b74d4a77f`.
+    unsafe {
+        let handles_base = mgr.add(0x730) as usize;
+        let handles_end = handles_base + 300 * 8;
+        let queue = &mut *(mgr.add(0x1090) as *mut [usize; 300]);
+        let head = &mut *(mgr.add(0x19f4) as *mut i32);
+        let count = &mut *(mgr.add(0x19f8) as *mut i32);
+        let snapshot_count = &mut *(mgr.add(0x1a00) as *mut i32);
+
+        if *count > 0 && *count <= 300 {
+            let mut i = 0i32;
+            while i < *count {
+                let phys = (*head + i + 1).rem_euclid(300) as usize;
+                let handle_ptr = queue[phys];
+                if handle_ptr < handles_base
+                    || handle_ptr >= handles_end
+                    || (handle_ptr - handles_base) % 8 != 0
+                {
+                    let hit = RING_DEAD_EVICT_HITS.fetch_add(1, Ordering::Relaxed) + 1;
+                    if hit <= 32 || hit.is_power_of_two() {
+                        tracing::warn!(
+                            phase,
+                            hit,
+                            ring_idx = i,
+                            handle_ptr = format_args!("{handle_ptr:#x}"),
+                            inserts = RING_INSERT_TOTAL.load(Ordering::Relaxed),
+                            removes = RING_REMOVE_TOTAL.load(Ordering::Relaxed),
+                            "ring-guard: evicted corrupt handle_ptr from shape-test ring"
+                        );
+                    }
+                    evict_ring_entry_with_snapshot(
+                        queue,
+                        head,
+                        count,
+                        snapshot_count,
+                        i,
+                        update_snapshot,
+                    );
+                    continue;
+                }
+
+                let handle_slot = (handle_ptr - handles_base) / 8;
+                let obj_addr = *(handle_ptr as *const usize);
+                let probed = probe_ring_object(obj_addr);
+                if probed.and_then(|(vt, _, _)| classify_ring_vtable(image, vt).ok()).is_some() {
+                    i += 1;
+                    continue;
+                }
+
+                let hit = RING_DEAD_EVICT_HITS.fetch_add(1, Ordering::Relaxed) + 1;
+                let shadow = RING_SHADOW
+                    .lock()
+                    .ok()
+                    .map(|mut table| {
+                        let s = table[handle_slot];
+                        table[handle_slot] = RingShadowSlot::EMPTY;
+                        s
+                    })
+                    .unwrap_or(RingShadowSlot::EMPTY);
+
+                if hit <= 32 || hit.is_power_of_two() {
+                    let (read_id, read_state) = probed.map_or((u32::MAX, u32::MAX), |(_, id, st)| (id, st));
+                    tracing::warn!(
+                        phase,
+                        hit,
+                        ring_idx = i,
+                        handle_slot,
+                        obj = format_args!("{obj_addr:#x}"),
+                        current_vtable = format_ring_vtable(image, probed),
+                        read_id = format_args!("{read_id:#x}"),
+                        read_state,
+                        orig_obj = format_args!("{:#x}", shadow.obj),
+                        orig_id = format_args!("{:#x}", shadow.id),
+                        orig_vtable = format_args!("+{:#x}", shadow.vtable_rva),
+                        insert_caller = format_args!("+{:#x}", shadow.caller_rva),
+                        inserts = RING_INSERT_TOTAL.load(Ordering::Relaxed),
+                        removes = RING_REMOVE_TOTAL.load(Ordering::Relaxed),
+                        caller_stack = ?format_ring_caller_stack(),
+                        "ring-guard: evicted dead/destroyed object from shape-test ring"
+                    );
+                }
+
+                *(handle_ptr as *mut usize) = 0;
+                free_handle_slot(mgr, handle_slot as u32);
+                evict_ring_entry_with_snapshot(
+                    queue,
+                    head,
+                    count,
+                    snapshot_count,
+                    i,
+                    update_snapshot,
+                );
+            }
+        }
+    }
+
+    mgr_unlock(lock_ptr);
+}
+
+fn evict_ring_entry_with_snapshot(
+    queue: &mut [usize; 300],
+    head: &mut i32,
+    count: &mut i32,
+    snapshot_count: &mut i32,
+    ring_idx: i32,
+    update_snapshot: bool,
+) {
+    remove_ring_entry_only(queue, head, count, ring_idx);
+    if update_snapshot && ring_idx < *snapshot_count {
+        *snapshot_count -= 1;
+    }
 }
 
 fn remove_ring_entry_only(queue: &mut [usize; 300], head: &mut i32, count: &mut i32, ring_idx: i32) {
