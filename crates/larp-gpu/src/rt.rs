@@ -3633,7 +3633,6 @@ fn effective_build_flags(top: bool, flags: u32) -> u32 {
 }
 
 /// D3D12's (and the title's build descriptions') `ALLOW_UPDATE` build flag.
-const ALLOW_UPDATE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
 
 /// Whether a build call puts a UAV barrier between its copies of the positions
 /// ([`write_copies`]) and its first build: on an NVIDIA card under Wine, when the call recorded

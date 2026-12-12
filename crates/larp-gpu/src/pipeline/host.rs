@@ -1015,7 +1015,7 @@ impl HostPipeline {
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
             let made = super::blobs::pipeline(
-                &host.device,
+                device,
                 &name,
                 "compute",
                 // SAFETY: the description points at live data; the cached
@@ -1181,7 +1181,7 @@ impl HostPipeline {
                 return graphics_depth_bounds_pipeline(device, &root, desc, g.depth1(), name);
             }
             super::blobs::pipeline(
-                &host.device,
+                device,
                 name,
                 "graphics",
                 // SAFETY: the description points at live data; the cached

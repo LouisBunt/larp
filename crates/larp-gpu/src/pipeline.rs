@@ -169,7 +169,7 @@ impl Shader {
             &self.translated,
             || {
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-                let mut done = translate(&self.container, Some(&self.blake3), false);
+                let mut done = translate(&self.container, &self.hash, Some(&self.blake3), false);
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
@@ -298,7 +298,7 @@ impl Shader {
         let cell = if quad { &self.unreplaced_quad } else { &self.unreplaced };
         timed(cell, || {
             let zone = larp_tracy::zone!("shader translation (PSO fallback)", "{} {}", self.stage, self.hash);
-            let done = translate(&self.container, Some(&self.blake3), quad);
+            let done = translate(&self.container, &self.hash, Some(&self.blake3), quad);
             drop(zone);
             match done {
                 Ok(t) => {
@@ -361,7 +361,7 @@ impl Shader {
                     return None;
                 }
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(&self.container, Some(&self.blake3), true);
+                let done = translate(&self.container, &self.hash, Some(&self.blake3), true);
                 drop(zone);
                 match done {
                     Ok(t) => {
@@ -483,7 +483,13 @@ fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated>
 
 /// The translation of `container`, or with `quad_masked` its quad mask variant
 /// (`larp_shader::emit::translate_quad_masked`).
-fn translate(container: &[u8], full_hash: Option<&[u8; 32]>, quad_masked: bool) -> Result<Translated, String> {
+fn translate(container: &[u8], hash: &str, full_hash: Option<&[u8; 32]>, quad_masked: bool) -> Result<Translated, String> {
+    let patched = crate::dof::container(container, hash);
+    let full_hash = match &patched {
+        std::borrow::Cow::Borrowed(_) => full_hash,
+        std::borrow::Cow::Owned(_) => None,
+    };
+    let container: &[u8] = &patched;
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
     let (host, meta) = if quad_masked {
